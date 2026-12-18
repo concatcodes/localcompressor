@@ -1,0 +1,2199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Local Compressor — 100% Local &amp; Private File Utility</title>
+  <!-- Load Inter font for clean typography -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <!-- Tailwind CSS via CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', '-apple-system', 'BlinkMacSystemFont', 'Segoe UI', 'Noto Sans', 'Helvetica', 'Arial', 'sans-serif'],
+            mono: ['ui-monospace', 'SFMono-Regular', 'SF Mono', 'Menlo', 'Consolas', 'Liberation Mono', 'monospace']
+          }
+        }
+      }
+    };
+  </script>
+  <!-- React 18 & ReactDOM 18 UMD -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <!-- Babel Standalone for JSX compilation in-browser -->
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <!-- Lucide Icons UMD -->
+  <script src="https://unpkg.com/lucide@latest/dist/umd/lucide.min.js"></script>
+  <!-- JSZip for batch image ZIP downloads -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+  <!-- pdf-lib for PDF manipulation & rebuilding -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
+  <!-- pdf.js for local client-side PDF page rendering -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+</head>
+<body class="antialiased selection:bg-blue-500/20">
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useRef, useCallback } = React;
+
+    // Configure pdf.js worker safely from CDN
+    if (window.pdfjsLib && window.pdfjsLib.GlobalWorkerOptions) {
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc =
+        'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+    }
+
+    // ========================================================================
+    // ICON HELPER USING LUCIDE UMD
+    // ========================================================================
+    function Icon({ name, className = 'w-4 h-4' }) {
+      const containerRef = useRef(null);
+
+      useEffect(() => {
+        if (!containerRef.current || !window.lucide) return;
+        containerRef.current.innerHTML = '';
+        const iconName = name
+          .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+          .toLowerCase();
+        const svgEl = window.lucide.createElement(window.lucide.icons[name] || window.lucide.icons.Shield || iconName);
+        if (svgEl) {
+          className.split(' ').filter(Boolean).forEach((cls) => svgEl.classList.add(cls));
+          containerRef.current.appendChild(svgEl);
+        }
+      }, [name, className]);
+
+      return <span ref={containerRef} className="inline-flex items-center justify-center shrink-0" aria-hidden="true" />;
+    }
+
+    // ========================================================================
+    // UNIT & SIZE FORMATTING UTILITIES
+    // ========================================================================
+    const UNIT_MULTIPLIERS = {
+      KB: 1024,
+      MB: 1024 * 1024,
+      GB: 1024 * 1024 * 1024
+    };
+
+    /**
+     * Converts numeric value + unit ('KB' | 'MB' | 'GB') into exact byte count.
+     */
+    function targetToBytes(value, unit) {
+      const num = parseFloat(value);
+      if (!num || num <= 0 || Number.isNaN(num)) return 0;
+      return Math.floor(num * (UNIT_MULTIPLIERS[unit] || 1024));
+    }
+
+    /**
+     * Formats byte count into readable units (B, KB, MB, GB).
+     */
+    function formatBytes(bytes, decimals = 2) {
+      if (!bytes || bytes <= 0) return '0 B';
+      const k = 1024;
+      const dm = decimals < 0 ? 0 : decimals;
+      const sizes = ['B', 'KB', 'MB', 'GB'];
+      const i = Math.min(sizes.length - 1, Math.floor(Math.log(bytes) / Math.log(k)));
+      return `${parseFloat((bytes / Math.pow(k, i)).toFixed(dm))} ${sizes[i]}`;
+    }
+
+    /**
+     * Calculates percentage reduction between original and compressed sizes.
+     */
+    function calcReduction(originalSize, newSize) {
+      if (!originalSize || originalSize <= 0) return 0;
+      return Math.round(((originalSize - newSize) / originalSize) * 100);
+    }
+
+    /**
+     * Triggers a browser file download from Blob or Uint8Array.
+     */
+    function triggerDownload(data, filename, mimeType = 'application/octet-stream') {
+      try {
+        const blob = data instanceof Blob ? data : new Blob([data], { type: mimeType });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = filename;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+      } catch (err) {
+        console.error('Download error:', err);
+      }
+    }
+
+    // ========================================================================
+    // IMAGE COMPRESSION ENGINE (TARGET KB / MB / GB + OPTIONAL MAX W/H)
+    // ========================================================================
+    function loadImageElement(file) {
+      return new Promise((resolve, reject) => {
+        const img = new Image();
+        const url = URL.createObjectURL(file);
+        img.onload = () => {
+          URL.revokeObjectURL(url);
+          resolve(img);
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(url);
+          reject(new Error(`Unable to load image "${file.name}".`));
+        };
+        img.src = url;
+      });
+    }
+
+    function canvasHasTransparency(ctx, width, height) {
+      const sampleW = Math.min(width, 256);
+      const sampleH = Math.min(height, 256);
+      const tempCanvas = document.createElement('canvas');
+      tempCanvas.width = sampleW;
+      tempCanvas.height = sampleH;
+      const tempCtx = tempCanvas.getContext('2d');
+      tempCtx.drawImage(ctx.canvas, 0, 0, sampleW, sampleH);
+      const data = tempCtx.getImageData(0, 0, sampleW, sampleH).data;
+      for (let i = 3; i < data.length; i += 16) {
+        if (data[i] < 250) return true;
+      }
+      return false;
+    }
+
+    function canvasToBlobAsync(canvas, mimeType, quality) {
+      return new Promise((resolve, reject) => {
+        canvas.toBlob(
+          (blob) => {
+            if (!blob) reject(new Error('Failed to encode image on canvas.'));
+            else resolve(blob);
+          },
+          mimeType,
+          quality
+        );
+      });
+    }
+
+    /**
+     * Compresses an image file to stay strictly under `targetBytes` where possible,
+     * honoring optional maxWidth and maxHeight constraints while preserving quality.
+     */
+    async function compressImageToTargetSize(file, targetBytes, maxWidthInput, maxHeightInput) {
+      const img = await loadImageElement(file);
+      const origW = img.naturalWidth || img.width;
+      const origH = img.naturalHeight || img.height;
+
+      const parsedMaxW = parseInt(maxWidthInput, 10);
+      const parsedMaxH = parseInt(maxHeightInput, 10);
+      const hasMaxW = !Number.isNaN(parsedMaxW) && parsedMaxW > 0;
+      const hasMaxH = !Number.isNaN(parsedMaxH) && parsedMaxH > 0;
+
+      // Compute initial bounding box if max width / max height is specified
+      let baseRatio = 1;
+      if (hasMaxW) {
+        baseRatio = Math.min(baseRatio, parsedMaxW / origW);
+      }
+      if (hasMaxH) {
+        baseRatio = Math.min(baseRatio, parsedMaxH / origH);
+      }
+
+      const boundedW = Math.max(1, Math.round(origW * baseRatio));
+      const boundedH = Math.max(1, Math.round(origH * baseRatio));
+
+      // If already within targetBytes and no dimension cap forced a resize, keep original file
+      if (file.size <= targetBytes && baseRatio >= 1) {
+        return {
+          blob: file,
+          size: file.size,
+          width: origW,
+          height: origH,
+          alreadyUnderLimit: true,
+          fitsLimit: true,
+          outputExt: null
+        };
+      }
+
+      // Detect transparency if PNG
+      const probeCanvas = document.createElement('canvas');
+      probeCanvas.width = Math.min(origW, 1024);
+      probeCanvas.height = Math.min(origH, 1024);
+      const probeCtx = probeCanvas.getContext('2d');
+      probeCtx.drawImage(img, 0, 0, probeCanvas.width, probeCanvas.height);
+
+      const isPng = file.type === 'image/png';
+      const hasAlpha = isPng ? canvasHasTransparency(probeCtx, probeCanvas.width, probeCanvas.height) : false;
+
+      const targetMime =
+        hasAlpha || file.type === 'image/webp' ? 'image/webp' : 'image/jpeg';
+      const outputExt = targetMime === 'image/webp' ? '.webp' : '.jpg';
+
+      // Progressive dimension reduction steps on top of any optional maxW/maxH cap
+      const scaleFactors = [1.0, 0.85, 0.7, 0.55, 0.42, 0.3, 0.22, 0.15, 0.1];
+      let smallestBlob = null;
+      let smallestDims = { width: boundedW, height: boundedH };
+
+      for (const factor of scaleFactors) {
+        const w = Math.max(24, Math.round(boundedW * factor));
+        const h = Math.max(24, Math.round(boundedH * factor));
+
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+
+        if (targetMime === 'image/jpeg') {
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, w, h);
+        }
+
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, 0, 0, w, h);
+
+        // Check minimum quality first
+        const minBlob = await canvasToBlobAsync(canvas, targetMime, 0.06);
+        if (!smallestBlob || minBlob.size < smallestBlob.size) {
+          smallestBlob = minBlob;
+          smallestDims = { width: w, height: h };
+        }
+
+        if (minBlob.size > targetBytes) {
+          continue;
+        }
+
+        // Binary search quality in [0.06, 0.95] to maximize sharpness under targetBytes
+        let low = 0.06;
+        let high = 0.95;
+        let bestBlob = minBlob;
+
+        for (let i = 0; i < 7; i++) {
+          const mid = Number(((low + high) / 2).toFixed(3));
+          const candidate = await canvasToBlobAsync(canvas, targetMime, mid);
+          if (candidate.size <= targetBytes) {
+            bestBlob = candidate;
+            low = mid;
+          } else {
+            high = mid;
+          }
+        }
+
+        return {
+          blob: bestBlob,
+          size: bestBlob.size,
+          width: w,
+          height: h,
+          alreadyUnderLimit: false,
+          fitsLimit: bestBlob.size <= targetBytes,
+          outputExt
+        };
+      }
+
+      return {
+        blob: smallestBlob,
+        size: smallestBlob ? smallestBlob.size : file.size,
+        width: smallestDims.width,
+        height: smallestDims.height,
+        alreadyUnderLimit: false,
+        fitsLimit: smallestBlob ? smallestBlob.size <= targetBytes : false,
+        outputExt
+      };
+    }
+
+    // ========================================================================
+    // STANDARD PDF 128-BIT RC4 PASSWORD ENCRYPTION (ISO 32000-1)
+    // ========================================================================
+    function md5Bytes(inputBytes) {
+      const r = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21
+      ];
+      const k = new Uint32Array(64);
+      for (let i = 0; i < 64; i++) {
+        k[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296) >>> 0;
+      }
+
+      let h0 = 0x67452301;
+      let h1 = 0xefcdab89;
+      let h2 = 0x98badcfe;
+      let h3 = 0x10325476;
+
+      const origLen = inputBytes.length;
+      const bitLen = origLen * 8;
+      const padLen = (((origLen + 8) >>> 6) + 1) * 64;
+      const msg = new Uint8Array(padLen);
+      msg.set(inputBytes);
+      msg[origLen] = 0x80;
+
+      const view = new DataView(msg.buffer);
+      view.setUint32(padLen - 8, bitLen >>> 0, true);
+      view.setUint32(padLen - 4, Math.floor(bitLen / 4294967296) >>> 0, true);
+
+      const w = new Uint32Array(16);
+      for (let offset = 0; offset < padLen; offset += 64) {
+        for (let j = 0; j < 16; j++) {
+          w[j] = view.getUint32(offset + j * 4, true);
+        }
+
+        let a = h0;
+        let b = h1;
+        let c = h2;
+        let d = h3;
+
+        for (let i = 0; i < 64; i++) {
+          let f, g;
+          if (i < 16) {
+            f = (b & c) | (~b & d);
+            g = i;
+          } else if (i < 32) {
+            f = (d & b) | (~d & c);
+            g = (5 * i + 1) % 16;
+          } else if (i < 48) {
+            f = b ^ c ^ d;
+            g = (3 * i + 5) % 16;
+          } else {
+            f = c ^ (b | ~d);
+            g = (7 * i) % 16;
+          }
+
+          const temp = d;
+          d = c;
+          c = b;
+          const sum = (a + f + k[i] + w[g]) >>> 0;
+          const rotated = ((sum << r[i]) | (sum >>> (32 - r[i]))) >>> 0;
+          b = (b + rotated) >>> 0;
+          a = temp;
+        }
+
+        h0 = (h0 + a) >>> 0;
+        h1 = (h1 + b) >>> 0;
+        h2 = (h2 + c) >>> 0;
+        h3 = (h3 + d) >>> 0;
+      }
+
+      const out = new Uint8Array(16);
+      const outView = new DataView(out.buffer);
+      outView.setUint32(0, h0, true);
+      outView.setUint32(4, h1, true);
+      outView.setUint32(8, h2, true);
+      outView.setUint32(12, h3, true);
+      return out;
+    }
+
+    function rc4Transform(key, data) {
+      const s = new Uint8Array(256);
+      for (let i = 0; i < 256; i++) s[i] = i;
+
+      let j = 0;
+      for (let i = 0; i < 256; i++) {
+        j = (j + s[i] + key[i % key.length]) & 0xff;
+        const tmp = s[i];
+        s[i] = s[j];
+        s[j] = tmp;
+      }
+
+      const out = new Uint8Array(data.length);
+      let i = 0;
+      j = 0;
+      for (let k = 0; k < data.length; k++) {
+        i = (i + 1) & 0xff;
+        j = (j + s[i]) & 0xff;
+        const tmp = s[i];
+        s[i] = s[j];
+        s[j] = tmp;
+        const rnd = s[(s[i] + s[j]) & 0xff];
+        out[k] = data[k] ^ rnd;
+      }
+      return out;
+    }
+
+    const PDF_PADDING = new Uint8Array([
+      0x28, 0xbf, 0x4e, 0x5e, 0x4e, 0x75, 0x8a, 0x41,
+      0x64, 0x00, 0x4e, 0x56, 0xff, 0xfa, 0x01, 0x08,
+      0x2e, 0x2e, 0x00, 0xb6, 0xd0, 0x68, 0x3e, 0x80,
+      0x2f, 0x0c, 0xa9, 0xfe, 0x64, 0x53, 0x69, 0x7a
+    ]);
+
+    function padPassword(password) {
+      const encoder = new TextEncoder();
+      const raw = encoder.encode(password || '');
+      const padded = new Uint8Array(32);
+      const len = Math.min(raw.length, 32);
+      padded.set(raw.subarray(0, len), 0);
+      if (len < 32) {
+        padded.set(PDF_PADDING.subarray(0, 32 - len), len);
+      }
+      return padded;
+    }
+
+    function bytesToHex(bytes) {
+      return Array.from(bytes)
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+    }
+
+    async function encryptPdfWithPassword(pdfBytes, userPassword, ownerPassword) {
+      const {
+        PDFDocument,
+        PDFName,
+        PDFHexString,
+        PDFNumber,
+        PDFDict,
+        PDFArray,
+        PDFString,
+        PDFRawStream
+      } = window.PDFLib;
+
+      const srcDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: false });
+      const cleanBytes = await srcDoc.save({ useObjectStreams: false });
+      const pdfDoc = await PDFDocument.load(cleanBytes);
+
+      const fileId = new Uint8Array(16);
+      crypto.getRandomValues(fileId);
+
+      const P = -4;
+      const keyLengthBytes = 16;
+
+      const ownerPad = padPassword(ownerPassword || userPassword);
+      let ownerHash = md5Bytes(ownerPad);
+      for (let i = 0; i < 50; i++) {
+        ownerHash = md5Bytes(ownerHash.subarray(0, keyLengthBytes));
+      }
+      const ownerRc4Key = ownerHash.subarray(0, keyLengthBytes);
+      const userPad = padPassword(userPassword);
+      let O = rc4Transform(ownerRc4Key, userPad);
+      for (let i = 1; i <= 19; i++) {
+        const iterKey = new Uint8Array(keyLengthBytes);
+        for (let j = 0; j < keyLengthBytes; j++) {
+          iterKey[j] = ownerRc4Key[j] ^ i;
+        }
+        O = rc4Transform(iterKey, O);
+      }
+
+      const pBytes = new Uint8Array(4);
+      new DataView(pBytes.buffer).setInt32(0, P, true);
+
+      const keyInput = new Uint8Array(32 + 32 + 4 + 16);
+      keyInput.set(userPad, 0);
+      keyInput.set(O, 32);
+      keyInput.set(pBytes, 64);
+      keyInput.set(fileId, 68);
+
+      let fileKey = md5Bytes(keyInput);
+      for (let i = 0; i < 50; i++) {
+        fileKey = md5Bytes(fileKey.subarray(0, keyLengthBytes));
+      }
+      fileKey = fileKey.subarray(0, keyLengthBytes);
+
+      const uInput = new Uint8Array(32 + 16);
+      uInput.set(PDF_PADDING, 0);
+      uInput.set(fileId, 32);
+      let U = rc4Transform(fileKey, md5Bytes(uInput));
+      for (let i = 1; i <= 19; i++) {
+        const iterKey = new Uint8Array(keyLengthBytes);
+        for (let j = 0; j < keyLengthBytes; j++) {
+          iterKey[j] = fileKey[j] ^ i;
+        }
+        U = rc4Transform(iterKey, U);
+      }
+      const uFinal = new Uint8Array(32);
+      uFinal.set(U, 0);
+
+      function deriveObjectKey(objNum, genNum) {
+        const objInput = new Uint8Array(keyLengthBytes + 5);
+        objInput.set(fileKey, 0);
+        objInput[keyLengthBytes] = objNum & 0xff;
+        objInput[keyLengthBytes + 1] = (objNum >>> 8) & 0xff;
+        objInput[keyLengthBytes + 2] = (objNum >>> 16) & 0xff;
+        objInput[keyLengthBytes + 3] = genNum & 0xff;
+        objInput[keyLengthBytes + 4] = (genNum >>> 8) & 0xff;
+        const digest = md5Bytes(objInput);
+        return digest.subarray(0, Math.min(keyLengthBytes + 5, 16));
+      }
+
+      function encryptPdfObject(obj, objKey) {
+        if (!obj) return;
+        if (obj instanceof PDFDict) {
+          const entries = obj.entries();
+          for (const [key, val] of entries) {
+            if (val instanceof PDFString || val instanceof PDFHexString) {
+              const rawBytes = val.asBytes();
+              const encBytes = rc4Transform(objKey, rawBytes);
+              obj.set(key, PDFHexString.of(bytesToHex(encBytes)));
+            } else if (val instanceof PDFDict || val instanceof PDFArray) {
+              encryptPdfObject(val, objKey);
+            }
+          }
+        } else if (obj instanceof PDFArray) {
+          const size = obj.size();
+          for (let idx = 0; idx < size; idx++) {
+            const val = obj.get(idx);
+            if (val instanceof PDFString || val instanceof PDFHexString) {
+              const rawBytes = val.asBytes();
+              const encBytes = rc4Transform(objKey, rawBytes);
+              obj.set(idx, PDFHexString.of(bytesToHex(encBytes)));
+            } else if (val instanceof PDFDict || val instanceof PDFArray) {
+              encryptPdfObject(val, objKey);
+            }
+          }
+        }
+      }
+
+      const context = pdfDoc.context;
+      const indirectObjects = context.enumerateIndirectObjects();
+
+      for (const [ref, obj] of indirectObjects) {
+        const objKey = deriveObjectKey(ref.objectNumber, ref.generationNumber);
+        if (obj instanceof PDFRawStream) {
+          encryptPdfObject(obj.dict, objKey);
+          obj.contents = rc4Transform(objKey, obj.contents);
+        } else if (obj instanceof PDFDict || obj instanceof PDFArray) {
+          encryptPdfObject(obj, objKey);
+        }
+      }
+
+      const encryptDict = context.obj({
+        Filter: PDFName.of('Standard'),
+        V: PDFNumber.of(2),
+        R: PDFNumber.of(3),
+        Length: PDFNumber.of(128),
+        P: PDFNumber.of(P),
+        O: PDFHexString.of(bytesToHex(O)),
+        U: PDFHexString.of(bytesToHex(uFinal))
+      });
+      const encryptRef = context.register(encryptDict);
+      context.trailerInfo.Encrypt = encryptRef;
+
+      const idHex = PDFHexString.of(bytesToHex(fileId));
+      context.trailerInfo.ID = context.obj([idHex, idHex]);
+
+      return await pdfDoc.save({ useObjectStreams: false });
+    }
+
+    // ========================================================================
+    // SHARED TARGET SIZE BAR COMPONENT
+    // ========================================================================
+    function TargetSizeControl({
+      darkMode,
+      label,
+      targetValue,
+      targetUnit,
+      onValueChange,
+      onUnitChange,
+      presets,
+      onApplyPreset,
+      actionButton
+    }) {
+      return (
+        <div
+          className={`rounded-[6px] border overflow-hidden ${
+            darkMode ? 'border-[#30363d] bg-[#0d1117]' : 'border-[#d0d7de] bg-[#ffffff]'
+          }`}
+        >
+          <div
+            className={`px-4 py-2.5 border-b flex items-center justify-between gap-2 ${
+              darkMode
+                ? 'bg-[#161b22] border-[#30363d] text-[#e6edf3]'
+                : 'bg-[#f6f8fa] border-[#d0d7de] text-[#1f2328]'
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              <Icon name="SlidersHorizontal" className="w-3.5 h-3.5 text-[#7d8590]" />
+              <span className="text-xs font-semibold">{label}</span>
+            </div>
+            <span className="font-mono text-xs text-[#7d8590]">
+              Max size: {targetValue || 0} {targetUnit}
+            </span>
+          </div>
+
+          <div className="p-4 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+              <div className="flex items-stretch max-w-xs w-full">
+                <input
+                  type="number"
+                  inputMode="decimal"
+                  min="0.1"
+                  step="any"
+                  aria-label={label}
+                  value={targetValue}
+                  onChange={(e) => onValueChange(e.target.value)}
+                  placeholder="e.g. 50"
+                  className={`w-full px-3 py-1.5 text-sm font-mono rounded-l-[6px] border border-r-0 outline-none transition-colors ${
+                    darkMode
+                      ? 'bg-[#0d1117] border-[#30363d] text-[#e6edf3] placeholder-[#7d8590] focus:border-[#2f81f7] focus:ring-1 focus:ring-[#2f81f7]'
+                      : 'bg-[#f6f8fa] border-[#d0d7de] text-[#1f2328] placeholder-[#656d76] focus:bg-white focus:border-[#0969da] focus:ring-1 focus:ring-[#0969da]'
+                  }`}
+                />
+                <select
+                  aria-label="Target file size unit"
+                  value={targetUnit}
+                  onChange={(e) => onUnitChange(e.target.value)}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-r-[6px] border outline-none cursor-pointer transition-colors ${
+                    darkMode
+                      ? 'bg-[#21262d] border-[#30363d] text-[#e6edf3] hover:bg-[#30363d]'
+                      : 'bg-[#f6f8fa] border-[#d0d7de] text-[#24292f] hover:bg-[#f3f4f6]'
+                  }`}
+                >
+                  <option value="KB">KB</option>
+                  <option value="MB">MB</option>
+                  <option value="GB">GB</option>
+                </select>
+              </div>
+              {actionButton}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+              <span className="text-[11px] text-[#7d8590] mr-1">Common presets:</span>
+              {presets.map((preset) => {
+                const isSelected =
+                  Number(targetValue) === preset.value && targetUnit === preset.unit;
+                return (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() => onApplyPreset(preset.value, preset.unit)}
+                    className={`px-2.5 py-1 rounded-[6px] border text-xs font-medium transition-colors ${
+                      isSelected
+                        ? darkMode
+                          ? 'bg-[#2f81f71a] border-[#2f81f7] text-[#58a6ff]'
+                          : 'bg-[#0969da12] border-[#0969da] text-[#0969da]'
+                        : darkMode
+                        ? 'bg-[#161b22] hover:bg-[#21262d] border-[#30363d] text-[#c9d1d9]'
+                        : 'bg-[#f6f8fa] hover:bg-[#f3f4f6] border-[#d0d7de] text-[#24292f]'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    // ========================================================================
+    // TAB 1: COMPRESS IMAGE
+    // ========================================================================
+    const IMAGE_PRESETS = [
+      { label: '20 KB', value: 20, unit: 'KB' },
+      { label: '50 KB', value: 50, unit: 'KB' },
+      { label: '100 KB', value: 100, unit: 'KB' },
+      { label: '500 KB', value: 500, unit: 'KB' },
+      { label: '1 MB', value: 1, unit: 'MB' },
+      { label: '5 MB', value: 5, unit: 'MB' }
+    ];
+
+    function ImageCompressor({ darkMode, onCountChange }) {
+      const [items, setItems] = useState([]);
+      const [targetValue, setTargetValue] = useState('50');
+      const [targetUnit, setTargetUnit] = useState('KB');
+      const [maxWidth, setMaxWidth] = useState('');
+      const [maxHeight, setMaxHeight] = useState('');
+      const [isDragging, setIsDragging] = useState(false);
+      const [isProcessing, setIsProcessing] = useState(false);
+      const [isZipping, setIsZipping] = useState(false);
+      const [error, setError] = useState(null);
+      const fileInputRef = useRef(null);
+
+      useEffect(() => {
+        onCountChange?.(items.length);
+      }, [items.length, onCountChange]);
+
+      useEffect(() => {
+        return () => {
+          items.forEach((item) => {
+            if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+          });
+        };
+      }, []);
+
+      const currentTargetBytes = targetToBytes(targetValue, targetUnit);
+      const currentLimitLabel = `${targetValue || 0} ${targetUnit}`;
+
+      const processFiles = useCallback(
+        async (fileList, overrideVal = null, overrideUnit = null) => {
+          setError(null);
+          const val = overrideVal ?? targetValue;
+          const unit = overrideUnit ?? targetUnit;
+          const limitBytes = targetToBytes(val, unit);
+          const limitLabel = `${val || 0} ${unit}`;
+
+          if (!limitBytes || limitBytes < 1024) {
+            setError('Please enter a valid target maximum size of at least 1 KB.');
+            return;
+          }
+
+          const validMimes = ['image/jpeg', 'image/png', 'image/webp'];
+          const allFiles = Array.from(fileList);
+          const validFiles = allFiles.filter(
+            (f) =>
+              validMimes.includes(f.type) ||
+              /\.(jpe?g|png|webp)$/i.test(f.name)
+          );
+
+          if (validFiles.length === 0) {
+            setError('Unsupported file type. Please upload JPG, PNG, or WebP images.');
+            return;
+          }
+
+          if (validFiles.length < allFiles.length) {
+            setError('Some non-image or unsupported files were skipped.');
+          }
+
+          setIsProcessing(true);
+          try {
+            const processed = await Promise.all(
+              validFiles.map(async (file) => {
+                const res = await compressImageToTargetSize(
+                  file,
+                  limitBytes,
+                  maxWidth,
+                  maxHeight
+                );
+                const previewUrl = URL.createObjectURL(res.blob);
+                return {
+                  id: `${file.name}-${file.size}-${Math.random().toString(36).slice(2, 9)}`,
+                  file,
+                  name: file.name,
+                  originalSize: file.size,
+                  compressedBlob: res.blob,
+                  compressedSize: res.size,
+                  width: res.width,
+                  height: res.height,
+                  alreadyUnderLimit: res.alreadyUnderLimit,
+                  fitsLimit: res.fitsLimit,
+                  outputExt: res.outputExt,
+                  targetLabel: limitLabel,
+                  previewUrl
+                };
+              })
+            );
+            setItems((prev) => [...prev, ...processed]);
+          } catch (err) {
+            setError(err?.message || 'Image compression failed.');
+          } finally {
+            setIsProcessing(false);
+          }
+        },
+        [targetValue, targetUnit, maxWidth, maxHeight]
+      );
+
+      const recompressAll = async (overrideVal = null, overrideUnit = null) => {
+        if (items.length === 0) return;
+        const val = overrideVal ?? targetValue;
+        const unit = overrideUnit ?? targetUnit;
+        const limitBytes = targetToBytes(val, unit);
+        const limitLabel = `${val || 0} ${unit}`;
+
+        if (!limitBytes || limitBytes < 1024) {
+          setError('Please enter a valid target maximum size of at least 1 KB.');
+          return;
+        }
+
+        setIsProcessing(true);
+        setError(null);
+        try {
+          const updated = await Promise.all(
+            items.map(async (item) => {
+              if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+              const res = await compressImageToTargetSize(
+                item.file,
+                limitBytes,
+                maxWidth,
+                maxHeight
+              );
+              const previewUrl = URL.createObjectURL(res.blob);
+              return {
+                ...item,
+                compressedBlob: res.blob,
+                compressedSize: res.size,
+                width: res.width,
+                height: res.height,
+                alreadyUnderLimit: res.alreadyUnderLimit,
+                fitsLimit: res.fitsLimit,
+                outputExt: res.outputExt,
+                targetLabel: limitLabel,
+                previewUrl
+              };
+            })
+          );
+          setItems(updated);
+        } catch (err) {
+          setError(err?.message || 'Failed to re-compress images.');
+        } finally {
+          setIsProcessing(false);
+        }
+      };
+
+      const handleApplyPreset = (val, unit) => {
+        setTargetValue(String(val));
+        setTargetUnit(unit);
+        if (items.length > 0) {
+          recompressAll(val, unit);
+        }
+      };
+
+      const getDownloadName = (item) => {
+        const dotIdx = item.name.lastIndexOf('.');
+        const base = dotIdx > -1 ? item.name.slice(0, dotIdx) : item.name;
+        const origExt = dotIdx > -1 ? item.name.slice(dotIdx) : '.jpg';
+        if (item.alreadyUnderLimit) return item.name;
+        return `${base}-compressed${item.outputExt || origExt}`;
+      };
+
+      const handleDownloadZip = async () => {
+        if (items.length === 0 || !window.JSZip) return;
+        setIsZipping(true);
+        setError(null);
+        try {
+          const zip = new window.JSZip();
+          items.forEach((item) => {
+            zip.file(getDownloadName(item), item.compressedBlob);
+          });
+          const zipBlob = await zip.generateAsync({ type: 'blob' });
+          triggerDownload(zipBlob, 'compressed-images.zip', 'application/zip');
+        } catch (err) {
+          setError(err?.message || 'Could not create ZIP archive.');
+        } finally {
+          setIsZipping(false);
+        }
+      };
+
+      const handleReset = () => {
+        items.forEach((item) => {
+          if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+        });
+        setItems([]);
+        setError(null);
+        if (fileInputRef.current) fileInputRef.current.value = '';
+      };
+
+      const removeItem = (id) => {
+        setItems((prev) => {
+          const target = prev.find((i) => i.id === id);
+          if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+          return prev.filter((i) => i.id !== id);
+        });
+      };
+
+      return (
+        <div className="space-y-4">
+          <div>
+            <h2 className={`text-lg font-semibold ${darkMode ? 'text-[#e6edf3]' : 'text-[#1f2328]'}`}>
+              Compress Image
+            </h2>
+            <p className="text-xs text-[#7d8590] mt-0.5">
+              Compress JPG, PNG, or WebP images locally to fit under a target KB, MB, or GB limit with optional max dimensions.
+            </p>
+          </div>
+
+          {error && (
+            <div
+              role="alert"
+              className={`flex items-start gap-2.5 px-4 py-3 rounded-[6px] border text-sm ${
+                darkMode
+                  ? 'bg-[#f851491a] border-[#f8514966] text-[#ff7b72]'
+                  : 'bg-[#ffebe9] border-[#ff818266] text-[#cf222e]'
+              }`}
+            >
+              <Icon name="AlertCircle" className="w-4 h-4 mt-0.5 text-current" />
+              <span>{error}</span>
+            </div>
+          )}
+
+          <TargetSizeControl
+            darkMode={darkMode}
+            label="Target Maximum Size"
+            targetValue={targetValue}
+            targetUnit={targetUnit}
+            onValueChange={setTargetValue}
+            onUnitChange={setTargetUnit}
+            presets={IMAGE_PRESETS}
+            onApplyPreset={handleApplyPreset}
+            actionButton={
+              items.length > 0 ? (
+                <button
+                  type="button"
+                  disabled={isProcessing || !currentTargetBytes}
+                  onClick={() => recompressAll()}
+                  className={`px-3 py-1.5 rounded-[6px] border text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+                    darkMode
+                      ? 'bg-[#21262d] hover:bg-[#30363d] border-[#f0f6fc1a] text-[#e6edf3]'
+                      : 'bg-[#f6f8fa] hover:bg-[#f3f4f6] border-[#1f232826] text-[#24292f]'
+                  }`}
+                >
+                  <Icon name="RefreshCw" className={`w-3.5 h-3.5 ${isProcessing ? 'animate-spin' : ''}`} />
+                  <span>Apply ({currentLimitLabel})</span>
+                </button>
+              ) : null
+            }
+          />
+
+          {/* Optional Max Width & Max Height Inputs */}
+          <div
+            className={`rounded-[6px] border p-4 ${
+              darkMode ? 'border-[#30363d] bg-[#0d1117]' : 'border-[#d0d7de] bg-[#ffffff]'
+            }`}
+          >
+            <div className="flex flex-col sm:flex-row sm:items-end gap-3">
+              <div className="flex-1">
+                <label
+                  htmlFor="img-max-width"
+                  className={`block text-xs font-semibold mb-1 ${
+                    darkMode ? 'text-[#e6edf3]' : 'text-[#1f2328]'
+                  }`}
+                >
+                  Max Width (px) <span className="font-normal text-[#7d8590]">(optional)</span>
+                </label>
+                <input
+                  id="img-max-width"
+                  type="number"
+                  min="1"
+                  step="1"
+                  value={maxWidth}
+                  onChange={(e) => setMaxWidth(e.target.value)}
+                  placeholder="e.g. 1200"
+                  className={`w-full px-3 py-1.5 text-sm font-mono rounded-[6px] border outline-none transition-colors ${
+                    darkMode
+                      ? 'bg-[#0d1117] border-[#30363d] text-[#e6edf3] placeholder-[#7d8590] focus:border-[#2f81f7]'
+                      : 'bg-[#f6f8fa] border-[#d0d7de] text-[#1f2328] placeholder-[#656d76] focus:bg-white focus:border-[#0969da]'
+                  }`}
+                />
+              </div>
+              <div className="flex-1">
+                <label
+                  htmlFor="img-max-height"
+                  className={`block text-xs font-semibold mb-1 ${
+                    darkMode ? 'text-[#e6edf3]' : 'text-[#1f2328]'
+                  }`}
+                >
+                  Max Height (px) <span className="font-normal text-[#7d8590]">(optional)</span>
+                </label>
+                <input
+                  id="img-max-height"
+                  type="number"
+                  min="1"
+                  step="1"
+                  value={maxHeight}
+                  onChange={(e) => setMaxHeight(e.target.value)}
+                  placeholder="e.g. 1200"
+                  className={`w-full px-3 py-1.5 text-sm font-mono rounded-[6px] border outline-none transition-colors ${
+                    darkMode
+                      ? 'bg-[#0d1117] border-[#30363d] text-[#e6edf3] placeholder-[#7d8590] focus:border-[#2f81f7]'
+                      : 'bg-[#f6f8fa] border-[#d0d7de] text-[#1f2328] placeholder-[#656d76] focus:bg-white focus:border-[#0969da]'
+                  }`}
+                />
+              </div>
+              {items.length > 0 && (
+                <button
+                  type="button"
+                  disabled={isProcessing}
+                  onClick={() => recompressAll()}
+                  className={`px-3 py-1.5 rounded-[6px] border text-xs font-semibold transition-colors ${
+                    darkMode
+                      ? 'bg-[#21262d] hover:bg-[#30363d] border-[#f0f6fc1a] text-[#e6edf3]'
+                      : 'bg-[#f6f8fa] hover:bg-[#f3f4f6] border-[#1f232826] text-[#24292f]'
+                  }`}
+                >
+                  Update Dimensions
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Drag & Drop Zone */}
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setIsDragging(true);
+            }}
+            onDragLeave={() => setIsDragging(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setIsDragging(false);
+              if (e.dataTransfer.files?.length) processFiles(e.dataTransfer.files);
+            }}
+            onClick={() => fileInputRef.current?.click()}
+            className={`cursor-pointer rounded-[6px] border border-dashed p-8 text-center transition-colors ${
+              isDragging
+                ? darkMode
+                  ? 'border-[#2f81f7] bg-[#2f81f71a]'
+                  : 'border-[#0969da] bg-[#0969da0d]'
+                : darkMode
+                ? 'border-[#30363d] bg-[#161b22]/50 hover:border-[#8b949e]'
+                : 'border-[#d0d7de] bg-[#f6f8fa] hover:border-[#0969da]'
+            }`}
+          >
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
+              className="hidden"
+              onChange={(e) => {
+                if (e.target.files?.length) processFiles(e.target.files);
+              }}
+            />
+            <div className="flex flex-col items-center justify-center gap-2">
+              {isProcessing ? (
+                <Icon name="RefreshCw" className="w-6 h-6 animate-spin text-[#2f81f7]" />
+              ) : (
+                <Icon name="UploadCloud" className="w-6 h-6 text-[#7d8590]" />
+              )}
+              <p className={`text-sm font-medium ${darkMode ? 'text-[#e6edf3]' : 'text-[#1f2328]'}`}>
+                {isProcessing ? (
+                  `Compressing images under ${currentLimitLabel}...`
+                ) : (
+                  <>
+                    Drag &amp; drop JPG, PNG, or WebP images here, or{' '}
+                    <span className={darkMode ? 'text-[#2f81f7] underline' : 'text-[#0969da] underline'}>
+                      browse files
+                    </span>
+                  </>
+                )}
+              </p>
+              <p className="text-xs text-[#7d8590]">
+                Target: <strong className="font-mono">{currentLimitLabel}</strong> • Single or multiple files
+              </p>
+            </div>
+          </div>
+
+          {/* Processed Image Results */}
+          {items.length > 0 && (
+            <div
+              className={`rounded-[6px] border overflow-hidden ${
+                darkMode ? 'border-[#30363d] bg-[#0d1117]' : 'border-[#d0d7de] bg-[#ffffff]'
+              }`}
+            >
+              <div
+                className={`px-4 py-2.5 border-b flex flex-wrap items-center justify-between gap-2 ${
+                  darkMode
+                    ? 'bg-[#161b22] border-[#30363d]'
+                    : 'bg-[#f6f8fa] border-[#d0d7de]'
+                }`}
+              >
+                <span className={`text-xs font-semibold ${darkMode ? 'text-[#e6edf3]' : 'text-[#1f2328]'}`}>
+                  Compressed Images ({items.length})
+                </span>
+                <div className="flex items-center gap-2">
+                  {items.length > 1 && (
+                    <button
+                      type="button"
+                      disabled={isZipping}
+                      onClick={handleDownloadZip}
+                      className={`px-3 py-1 rounded-[6px] text-xs font-semibold text-white flex items-center gap-1.5 transition-colors ${
+                        darkMode
+                          ? 'bg-[#238636] hover:bg-[#2ea043] border border-[#f0f6fc1a]'
+                          : 'bg-[#1f883d] hover:bg-[#1a7f37] border border-[#1f232826]'
+                      }`}
+                    >
+                      <Icon name="Archive" className="w-3.5 h-3.5 text-white" />
+                      <span>{isZipping ? 'Creating ZIP...' : 'Download All as ZIP'}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleReset}
+                    className={`px-2.5 py-1 rounded-[6px] border text-xs font-medium flex items-center gap-1.5 transition-colors ${
+                      darkMode
+                        ? 'bg-[#21262d] hover:bg-[#30363d] border-[#f0f6fc1a] text-[#c9d1d9]'
+                        : 'bg-[#f6f8fa] hover:bg-[#f3f4f6] border-[#1f232826] text-[#24292f]'
+                    }`}
+                  >
+                    <Icon name="RefreshCw" className="w-3 h-3" />
+                    <span>Reset</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className={`divide-y ${darkMode ? 'divide-[#21262d]' : 'divide-[#d8dee4]'}`}>
+                {items.map((item) => {
+                  const savings = calcReduction(item.originalSize, item.compressedSize);
+                  return (
+                    <div
+                      key={item.id}
+                      className={`px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                        darkMode ? 'hover:bg-[#161b22]/60' : 'hover:bg-[#f6f8fa]'
+                      }`}
+                    >
+                      <div className="flex items-center gap-3 min-w-0 flex-1">
+                        <img
+                          src={item.previewUrl}
+                          alt={item.name}
+                          className={`w-10 h-10 rounded-[4px] object-cover border shrink-0 ${
+                            darkMode ? 'border-[#30363d]' : 'border-[#d0d7de]'
+                          }`}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <p className={`text-sm font-medium truncate ${darkMode ? 'text-[#e6edf3]' : 'text-[#1f2328]'}`}>
+                            {item.name}
+                          </p>
+                          <div className="flex flex-wrap items-center gap-2 font-mono text-xs mt-1">
+                            <span className="text-[#7d8590]">{formatBytes(item.originalSize)}</span>
+                            <span className="text-[#7d8590]">→</span>
+                            <span className={`font-semibold ${darkMode ? 'text-[#e6edf3]' : 'text-[#1f2328]'}`}>
+                              {formatBytes(item.compressedSize)}
+                            </span>
+                            {!item.alreadyUnderLimit && savings > 0 && (
+                              <span className="text-[#7d8590]">(-{savings}%)</span>
+                            )}
+                            {item.width && item.height && (
+                              <span className="text-[#7d8590]">
+                                [{item.width}×{item.height}]
+                              </span>
+                            )}
+                            {item.fitsLimit ? (
+                              <span
+                                className={`font-sans px-2 py-0.5 rounded-[4px] text-[11px] font-semibold ${
+                                  darkMode
+                                    ? 'bg-[#2ea04326] text-[#3fb950]'
+                                    : 'bg-[#dafbe1] text-[#1a7f37]'
+                                }`}
+                              >
+                                Under Target ({item.targetLabel})
+                              </span>
+                            ) : (
+                              <span
+                                className={`font-sans px-2 py-0.5 rounded-[4px] text-[11px] font-semibold ${
+                                  darkMode
+                                    ? 'bg-[#bb800926] text-[#e3b341]'
+                                    : 'bg-[#fff8c5] text-[#9a6700]'
+                                }`}
+                              >
+                                Closest Fit (target {item.targetLabel} too low)
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 justify-end">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            triggerDownload(
+                              item.compressedBlob,
+                              getDownloadName(item),
+                              item.compressedBlob.type
+                            )
+                          }
+                          className={`px-3 py-1.5 rounded-[6px] text-xs font-semibold text-white flex items-center gap-1.5 transition-colors ${
+                            darkMode
+                              ? 'bg-[#238636] hover:bg-[#2ea043] border border-[#f0f6fc1a]'
+                              : 'bg-[#1f883d] hover:bg-[#1a7f37] border border-[#1f232826]'
+                          }`}
+                        >
+                          <Icon name="Download" className="w-3.5 h-3.5 text-white" />
+                          <span>Download</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => removeItem(item.id)}
+                          aria-label="Remove item"
+                          className={`p-1.5 rounded-[6px] transition-colors ${
+                            darkMode
+                              ? 'text-[#7d8590] hover:text-[#ff7b72] hover:bg-[#21262d]'
+                              : 'text-[#656d76] hover:text-[#cf222e] hover:bg-[#f3f4f6]'
+                          }`}
+                        >
+                          <Icon name="Trash2" className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // ========================================================================
+    // TAB 2: COMPRESS PDF
+    // ========================================================================
+    const PDF_PRESETS = [
+      { label: '200 KB', value: 200, unit: 'KB' },
+      { label: '500 KB', value: 500, unit: 'KB' },
+      { label: '1 MB', value: 1, unit: 'MB' },
+      { label: '2 MB', value: 2, unit: 'MB' },
+      { label: '5 MB', value: 5, unit: 'MB' },
+      { label: '10 MB', value: 10, unit: 'MB' }
+    ];
+
+    function PdfCompressor({ darkMode, onCountChange }) {
+      const [pdfFile, setPdfFile] = useState(null);
+      const [targetValue, setTargetValue] = useState('1');
+      const [targetUnit, setTargetUnit] = useState('MB');
+      const [isDragging, setIsDragging] = useState(false);
+      const [isProcessing, setIsProcessing] = useState(false);
+      const [progress, setProgress] = useState({ current: 0, total: 0, pass: '' });
+      const [result, setResult] = useState(null);
+      const [error, setError] = useState(null);
+      const fileInputRef = useRef(null);
+
+      useEffect(() => {
+        onCountChange?.(pdfFile ? 1 : 0);
+      }, [pdfFile, onCountChange]);
+
+      const currentTargetBytes = targetToBytes(targetValue, targetUnit);
+      const currentLimitLabel = `${targetValue || 0} ${targetUnit}`;
+
+      const renderPdfPass = async (pdfDocProxy, numPages, scale, quality, passName) => {
+        const outPdf = await window.PDFLib.PDFDocument.create();
+        const canvas = document.createElement('canvas');
+        const ctx = canvas.getContext('2d');
+
+        for (let pageNum = 1; pageNum <= numPages; pageNum++) {
+          const page = await pdfDocProxy.getPage(pageNum);
+          const origViewport = page.getViewport({ scale: 1.0 });
+          const scaledViewport = page.getViewport({ scale });
+
+          canvas.width = Math.max(80, Math.floor(scaledViewport.width));
+          canvas.height = Math.max(80, Math.floor(scaledViewport.height));
+
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+          await page.render({
+            canvasContext: ctx,
+            viewport: scaledViewport
+          }).promise;
+
+          const jpegDataUrl = canvas.toDataURL('image/jpeg', quality);
+          const embeddedJpg = await outPdf.embedJpg(jpegDataUrl);
+          const outPage = outPdf.addPage([origViewport.width, origViewport.height]);
+          outPage.drawImage(embeddedJpg, {
+            x: 0,
+            y: 0,
+            width: origViewport.width,
+            height: origViewport.height
+          });
+
+          setProgress({ current: pageNum, total: numPages, pass: passName });
+        }
+
+        return await outPdf.save({ useObjectStreams: true });
+      };
+
+      const runPdfCompression = async (overrideVal = null, overrideUnit = null) => {
+        if (!pdfFile) return;
+        const val = overrideVal ?? targetValue;
+        const unit = overrideUnit ?? targetUnit;
+        const limitBytes = targetToBytes(val, unit);
+        const limitLabel = `${val || 0} ${unit}`;
+
+        if (!limitBytes || limitBytes < 1024) {
+          setError('Please enter a valid target maximum size of at least 1 KB.');
+          return;
+        }
+
+        setError(null);
+        setResult(null);
+        setIsProcessing(true);
+
+        try {
+          const dotIdx = pdfFile.name.lastIndexOf('.');
+          const baseName = dotIdx > -1 ? pdfFile.name.slice(0, dotIdx) : pdfFile.name;
+
+          if (pdfFile.size <= limitBytes) {
+            const origBytes = new Uint8Array(await pdfFile.arrayBuffer());
+            setResult({
+              bytes: origBytes,
+              originalSize: pdfFile.size,
+              compressedSize: pdfFile.size,
+              filename: pdfFile.name,
+              pages: null,
+              alreadyUnderLimit: true,
+              fitsLimit: true,
+              targetLabel: limitLabel
+            });
+            setIsProcessing(false);
+            return;
+          }
+
+          if (!window.pdfjsLib || !window.PDFLib) {
+            throw new Error('PDF processing libraries are not ready.');
+          }
+
+          const arrayBuffer = await pdfFile.arrayBuffer();
+          const pdfDocProxy = await window.pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+          const numPages = pdfDocProxy.numPages;
+
+          const perPageBudget = (limitBytes * 0.94) / Math.max(1, numPages);
+          let scale = 1.15;
+          let quality = 0.65;
+
+          if (perPageBudget < 25 * 1024) {
+            scale = 0.55;
+            quality = 0.32;
+          } else if (perPageBudget < 60 * 1024) {
+            scale = 0.75;
+            quality = 0.45;
+          } else if (perPageBudget < 150 * 1024) {
+            scale = 0.95;
+            quality = 0.58;
+          } else if (perPageBudget < 400 * 1024) {
+            scale = 1.2;
+            quality = 0.72;
+          } else {
+            scale = 1.5;
+            quality = 0.85;
+          }
+
+          setProgress({ current: 0, total: numPages, pass: 'Pass 1' });
+          let bestBytes = await renderPdfPass(pdfDocProxy, numPages, scale, quality, 'Pass 1');
+
+          if (bestBytes.byteLength > limitBytes) {
+            const ratio = limitBytes / bestBytes.byteLength;
+            const refinedScale = Math.max(0.35, Number((scale * Math.sqrt(ratio) * 0.9).toFixed(2)));
+            const refinedQuality = Math.max(0.18, Number((quality * ratio * 0.9).toFixed(2)));
+
+            setProgress({ current: 0, total: numPages, pass: 'Refining size' });
+            const pass2 = await renderPdfPass(
+              pdfDocProxy,
+              numPages,
+              refinedScale,
+              refinedQuality,
+              'Refining size'
+            );
+            if (pass2.byteLength < bestBytes.byteLength) bestBytes = pass2;
+          }
+
+          if (bestBytes.byteLength > limitBytes) {
+            setProgress({ current: 0, total: numPages, pass: 'Final pass' });
+            const pass3 = await renderPdfPass(pdfDocProxy, numPages, 0.32, 0.16, 'Final pass');
+            if (pass3.byteLength < bestBytes.byteLength) bestBytes = pass3;
+          }
+
+          setResult({
+            bytes: bestBytes,
+            originalSize: pdfFile.size,
+            compressedSize: bestBytes.byteLength,
+            filename: `${baseName}-compressed.pdf`,
+            pages: numPages,
+            alreadyUnderLimit: false,
+            fitsLimit: bestBytes.byteLength <= limitBytes,
+            targetLabel: limitLabel
+          });
+        } catch (err) {
+          if (err?.name === 'PasswordException') {
+            setError('This PDF is password-protected. Please unlock it first.');
+          } else {
+            setError(err?.message || 'An error occurred while compressing the PDF.');
+          }
+        } finally {
+          setIsProcessing(false);
+        }
+      };
+
+      const handleFileSelect = (file) => {
+        setError(null);
+        setResult(null);
+        if (!file || (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf'))) {
+          setError('Invalid file type. Please upload a .pdf document.');
+          return;
+        }
+        setPdfFile(file);
+      };
+
+      const handleApplyPreset = (val, unit) => {
+        setTargetValue(String(val));
+        setTargetUnit(unit);
+        if (pdfFile && !isProcessing) {
+          runPdfCompression(val, unit);
+        }
+      };
+
+      const handleReset = () => {
+        setPdfFile(null);
+        setResult(null);
+        setError(null);
+        setProgress({ current: 0, total: 0, pass: '' });
+        if (fileInputRef.current) fileInputRef.current.value = '';
+      };
+
+      const savings = result ? calcReduction(result.originalSize, result.compressedSize) : 0;
+      const pct = progress.total > 0 ? Math.round((progress.current / progress.total) * 100) : 0;
+
+      return (
+        <div className="space-y-4">
+          <div>
+            <h2 className={`text-lg font-semibold ${darkMode ? 'text-[#e6edf3]' : 'text-[#1f2328]'}`}>
+              Compress PDF
+            </h2>
+            <p className="text-xs text-[#7d8590] mt-0.5">
+              Render and rebuild PDF pages locally to fit under your target KB, MB, or GB limit.
+            </p>
+          </div>
+
+          <TargetSizeControl
+            darkMode={darkMode}
+            label="Target Maximum PDF Size"
+            targetValue={targetValue}
+            targetUnit={targetUnit}
+            onValueChange={setTargetValue}
+            onUnitChange={setTargetUnit}
+            presets={PDF_PRESETS}
+            onApplyPreset={handleApplyPreset}
+          />
+
+          {error && (
+            <div
+              role="alert"
+              className={`flex items-start gap-2.5 px-4 py-3 rounded-[6px] border text-sm ${
+                darkMode
+                  ? 'bg-[#f851491a] border-[#f8514966] text-[#ff7b72]'
+                  : 'bg-[#ffebe9] border-[#ff818266] text-[#cf222e]'
+              }`}
+            >
+              <Icon name="AlertCircle" className="w-4 h-4 mt-0.5 text-current" />
+              <span>{error}</span>
+            </div>
+          )}
+
+          {!pdfFile ? (
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setIsDragging(true);
+              }}
+              onDragLeave={() => setIsDragging(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setIsDragging(false);
+                if (e.dataTransfer.files?.[0]) handleFileSelect(e.dataTransfer.files[0]);
+              }}
+              onClick={() => fileInputRef.current?.click()}
+              className={`cursor-pointer rounded-[6px] border border-dashed p-10 text-center transition-colors ${
+                isDragging
+                  ? darkMode
+                    ? 'border-[#2f81f7] bg-[#2f81f71a]'
+                    : 'border-[#0969da] bg-[#0969da0d]'
+                  : darkMode
+                  ? 'border-[#30363d] bg-[#161b22]/50 hover:border-[#8b949e]'
+                  : 'border-[#d0d7de] bg-[#f6f8fa] hover:border-[#0969da]'
+              }`}
+            >
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="application/pdf,.pdf"
+                className="hidden"
+                onChange={(e) => {
+                  if (e.target.files?.[0]) handleFileSelect(e.target.files[0]);
+                }}
+              />
+              <div className="flex flex-col items-center justify-center gap-2">
+                <Icon name="FileDown" className="w-6 h-6 text-[#7d8590]" />
+                <p className={`text-sm font-medium ${darkMode ? 'text-[#e6edf3]' : 'text-[#1f2328]'}`}>
+                  Drag &amp; drop a PDF file here, or{' '}
+                  <span className={darkMode ? 'text-[#2f81f7] underline' : 'text-[#0969da] underline'}>
+                    browse file
+                  </span>
+                </p>
+                <p className="text-xs text-[#7d8590]">
+                  Target: <strong className="font-mono">{currentLimitLabel}</strong> • 100% client-side processing
+                </p>
+              </div>
+            </div>
+          ) : (
+            <div
+              className={`rounded-[6px] border overflow-hidden ${
+                darkMode ? 'border-[#30363d] bg-[#0d1117]' : 'border-[#d0d7de] bg-[#ffffff]'
+              }`}
+            >
+              <div
+                className={`px-4 py-2.5 border-b flex items-center justify-between gap-3 ${
+                  darkMode
+                    ? 'bg-[#161b22] border-[#30363d]'
+                    : 'bg-[#f6f8fa] border-[#d0d7de]'
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <Icon name="FileText" className="w-4 h-4 text-[#7d8590]" />
+                  <span className={`text-xs font-semibold truncate ${darkMode ? 'text-[#e6edf3]' : 'text-[#1f2328]'}`}>
+                    {pdfFile.name}
+                  </span>
+                  <span className="font-mono text-xs text-[#7d8590] shrink-0">
+                    ({formatBytes(pdfFile.size)})
+                  </span>
+                </div>
+                {!isProcessing && (
+                  <button
+                    type="button"
+                    onClick={handleReset}
+                    className={`px-2.5 py-1 rounded-[6px] border text-xs font-medium shrink-0 transition-colors ${
+                      darkMode
+                        ? 'bg-[#21262d] hover:bg-[#30363d] border-[#f0f6fc1a] text-[#c9d1d9]'
+                        : 'bg-[#f6f8fa] hover:bg-[#f3f4f6] border-[#1f232826] text-[#24292f]'
+                    }`}
+                  >
+                    Change file
+                  </button>
+                )}
+              </div>
+
+              <div className="p-4 space-y-4">
+                {isProcessing && (
+                  <div className="space-y-2">
+                    <div className="flex justify-between text-xs">
+                      <span className={darkMode ? 'text-[#e6edf3]' : 'text-[#1f2328]'}>
+                        {progress.pass || 'Processing'} — Page {progress.current} of {progress.total || '...'}
+                      </span>
+                      <span className="font-mono text-[#2f81f7] font-semibold">{pct}%</span>
+                    </div>
+                    <div
+                      className={`w-full h-2 rounded-full overflow-hidden ${
+                        darkMode ? 'bg-[#21262d]' : 'bg-[#d0d7de]'
+                      }`}
+                    >
+                      <div
+                        className="h-full bg-[#2f81f7] transition-all duration-150"
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {result && (
+                  <div
+                    className={`p-3.5 rounded-[6px] border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                      result.fitsLimit
+                        ? darkMode
+                          ? 'bg-[#2ea04314] border-[#3fb9504d]'
+                          : 'bg-[#dafbe1]/60 border-[#4ac26b66]'
+                        : darkMode
+                        ? 'bg-[#bb800914] border-[#e3b3414d]'
+                        : 'bg-[#fff8c5]/60 border-[#d4a72c66]'
+                    }`}
+                  >
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2 text-xs font-semibold">
+                        {result.fitsLimit ? (
+                          <>
+                            <Icon name="CheckCircle2" className="w-4 h-4 text-[#3fb950]" />
+                            <span className="text-[#3fb950]">
+                              Under Target ({result.targetLabel})
+                              {result.pages ? ` • ${result.pages} ${result.pages === 1 ? 'page' : 'pages'}` : ''}
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <Icon name="AlertCircle" className="w-4 h-4 text-[#d29922]" />
+                            <span className="text-[#d29922]">
+                              Closest Fit (target {result.targetLabel} too tight for {result.pages} pages)
+                            </span>
+                          </>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 font-mono text-xs pl-6">
+                        <span className="text-[#7d8590]">{formatBytes(result.originalSize)}</span>
+                        <span className="text-[#7d8590]">→</span>
+                        <span className={`font-semibold ${darkMode ? 'text-[#e6edf3]' : 'text-[#1f2328]'}`}>
+                          {formatBytes(result.compressedSize)}
+                        </span>
+                        {!result.alreadyUnderLimit && savings > 0 && (
+                          <span className="text-[#7d8590]">(-{savings}%)</span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => triggerDownload(result.bytes, result.filename, 'application/pdf')}
+                        className={`px-3.5 py-1.5 rounded-[6px] text-xs font-semibold text-white flex items-center gap-1.5 transition-colors ${
+                          darkMode
+                            ? 'bg-[#238636] hover:bg-[#2ea043] border border-[#f0f6fc1a]'
+                            : 'bg-[#1f883d] hover:bg-[#1a7f37] border border-[#1f232826]'
+                        }`}
+                      >
+                        <Icon name="Download" className="w-3.5 h-3.5 text-white" />
+                        <span>Download PDF</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => runPdfCompression()}
+                        className={`px-3 py-1.5 rounded-[6px] border text-xs font-medium flex items-center gap-1.5 transition-colors ${
+                          darkMode
+                            ? 'bg-[#21262d] hover:bg-[#30363d] border-[#f0f6fc1a] text-[#c9d1d9]'
+                            : 'bg-[#f6f8fa] hover:bg-[#f3f4f6] border-[#1f232826] text-[#24292f]'
+                        }`}
+                      >
+                        <Icon name="RefreshCw" className="w-3.5 h-3.5" />
+                        <span>Re-run</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleReset}
+                        className={`px-3 py-1.5 rounded-[6px] border text-xs font-medium transition-colors ${
+                          darkMode
+                            ? 'bg-[#21262d] hover:bg-[#30363d] border-[#f0f6fc1a] text-[#c9d1d9]'
+                            : 'bg-[#f6f8fa] hover:bg-[#f3f4f6] border-[#1f232826] text-[#24292f]'
+                        }`}
+                      >
+                        Reset
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {!result && !isProcessing && (
+                  <button
+                    type="button"
+                    disabled={!currentTargetBytes}
+                    onClick={() => runPdfCompression()}
+                    className={`px-4 py-1.5 rounded-[6px] text-xs font-semibold text-white flex items-center gap-1.5 transition-colors ${
+                      !currentTargetBytes
+                        ? 'opacity-50 cursor-not-allowed bg-[#238636]'
+                        : darkMode
+                        ? 'bg-[#238636] hover:bg-[#2ea043] border border-[#f0f6fc1a]'
+                        : 'bg-[#1f883d] hover:bg-[#1a7f37] border border-[#1f232826]'
+                    }`}
+                  >
+                    <Icon name="FileDown" className="w-3.5 h-3.5 text-white" />
+                    <span>Compress PDF under {currentLimitLabel}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // ========================================================================
+    // TAB 3: PROTECT PDF
+    // ========================================================================
+    function PdfProtector({ darkMode, onCountChange }) {
+      const [pdfFile, setPdfFile] = useState(null);
+      const [pdfBytes, setPdfBytes] = useState(null);
+      const [pageCount, setPageCount] = useState(0);
+      const [password, setPassword] = useState('');
+      const [confirmPassword, setConfirmPassword] = useState('');
+      const [showPassword, setShowPassword] = useState(false);
+      const [isDragging, setIsDragging] = useState(false);
+      const [isEncrypting, setIsEncrypting] = useState(false);
+      const [isDone, setIsDone] = useState(false);
+      const [error, setError] = useState(null);
+      const fileInputRef = useRef(null);
+
+      useEffect(() => {
+        onCountChange?.(pdfFile ? 1 : 0);
+      }, [pdfFile, onCountChange]);
+
+      const getStrength = (pwd) => {
+        if (!pwd) return { label: '', score: 0, bar: 'bg-[#30363d]', text: '' };
+        let score = 0;
+        if (pwd.length >= 6) score += 1;
+        if (pwd.length >= 10) score += 1;
+        if (/[A-Z]/.test(pwd) && /[a-z]/.test(pwd)) score += 1;
+        if (/[0-9]/.test(pwd) && /[^A-Za-z0-9]/.test(pwd)) score += 1;
+
+        if (score <= 1) return { label: 'Weak', score: 1, bar: 'bg-[#f85149]', text: 'text-[#f85149]' };
+        if (score === 2) return { label: 'Fair', score: 2, bar: 'bg-[#d29922]', text: 'text-[#d29922]' };
+        if (score === 3) return { label: 'Good', score: 3, bar: 'bg-[#2f81f7]', text: 'text-[#2f81f7]' };
+        return { label: 'Strong', score: 4, bar: 'bg-[#3fb950]', text: 'text-[#3fb950]' };
+      };
+
+      const strength = getStrength(password);
+
+      const handleFileSelect = async (file) => {
+        setError(null);
+        setIsDone(false);
+
+        if (!file || (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf'))) {
+          setError('Invalid file format. Please select a valid .pdf file.');
+          return;
+        }
+
+        try {
+          const buffer = await file.arrayBuffer();
+          const bytes = new Uint8Array(buffer);
+          const doc = await window.PDFLib.PDFDocument.load(bytes, { ignoreEncryption: false });
+          setPageCount(doc.getPageCount());
+          setPdfFile(file);
+          setPdfBytes(bytes);
+        } catch (err) {
+          const rawHeader = new TextDecoder('latin1').decode(
+            new Uint8Array(await file.slice(0, 8192).arrayBuffer())
+          );
+          if (
+            err?.message?.toLowerCase().includes('encrypt') ||
+            rawHeader.includes('/Encrypt')
+          ) {
+            setError('This PDF is already password-protected. Please choose an unlocked PDF.');
+          } else {
+            setError('Unable to read PDF. The file may be corrupted or unsupported.');
+          }
+          setPdfFile(null);
+          setPdfBytes(null);
+        }
+      };
+
+      const handleEncrypt = async (e) => {
+        e.preventDefault();
+        setError(null);
+
+        if (!pdfFile || !pdfBytes) {
+          setError('Please select a PDF file first.');
+          return;
+        }
+        if (!password.trim()) {
+          setError('Please enter a password.');
+          return;
+        }
+        if (confirmPassword && password !== confirmPassword) {
+          setError('Passwords do not match.');
+          return;
+        }
+
+        setIsEncrypting(true);
+        try {
+          await new Promise((r) => setTimeout(r, 30));
+          const encrypted = await encryptPdfWithPassword(pdfBytes, password, password);
+          const dotIdx = pdfFile.name.lastIndexOf('.');
+          const baseName = dotIdx > -1 ? pdfFile.name.slice(0, dotIdx) : pdfFile.name;
+          triggerDownload(encrypted, `${baseName}-protected.pdf`, 'application/pdf');
+          setIsDone(true);
+        } catch (err) {
+          setError(err?.message || 'Failed to encrypt PDF.');
+        } finally {
+          setIsEncrypting(false);
+        }
+      };
+
+      const handleReset = () => {
+        setPdfFile(null);
+        setPdfBytes(null);
+        setPageCount(0);
+        setPassword('');
+        setConfirmPassword('');
+        setIsDone(false);
+        setError(null);
+        if (fileInputRef.current) fileInputRef.current.value = '';
+      };
+
+      return (
+        <div className="space-y-4">
+          <div>
+            <h2 className={`text-lg font-semibold ${darkMode ? 'text-[#e6edf3]' : 'text-[#1f2328]'}`}>
+              Protect PDF
+            </h2>
+            <p className="text-xs text-[#7d8590] mt-0.5">
+              Add password protection to a PDF locally in your browser without uploading your file.
+            </p>
+          </div>
+
+          {error && (
+            <div
+              role="alert"
+              className={`flex items-start gap-2.5 px-4 py-3 rounded-[6px] border text-sm ${
+                darkMode
+                  ? 'bg-[#f851491a] border-[#f8514966] text-[#ff7b72]'
+                  : 'bg-[#ffebe9] border-[#ff818266] text-[#cf222e]'
+              }`}
+            >
+              <Icon name="AlertCircle" className="w-4 h-4 mt-0.5 text-current" />
+              <span>{error}</span>
+            </div>
+          )}
+
+          {!pdfFile ? (
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setIsDragging(true);
+              }}
+              onDragLeave={() => setIsDragging(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setIsDragging(false);
+                if (e.dataTransfer.files?.[0]) handleFileSelect(e.dataTransfer.files[0]);
+              }}
+              onClick={() => fileInputRef.current?.click()}
+              className={`cursor-pointer rounded-[6px] border border-dashed p-10 text-center transition-colors ${
+                isDragging
+                  ? darkMode
+                    ? 'border-[#2f81f7] bg-[#2f81f71a]'
+                    : 'border-[#0969da] bg-[#0969da0d]'
+                  : darkMode
+                  ? 'border-[#30363d] bg-[#161b22]/50 hover:border-[#8b949e]'
+                  : 'border-[#d0d7de] bg-[#f6f8fa] hover:border-[#0969da]'
+              }`}
+            >
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="application/pdf,.pdf"
+                className="hidden"
+                onChange={(e) => {
+                  if (e.target.files?.[0]) handleFileSelect(e.target.files[0]);
+                }}
+              />
+              <div className="flex flex-col items-center justify-center gap-2">
+                <Icon name="FileLock2" className="w-6 h-6 text-[#7d8590]" />
+                <p className={`text-sm font-medium ${darkMode ? 'text-[#e6edf3]' : 'text-[#1f2328]'}`}>
+                  Drag &amp; drop a PDF file here, or{' '}
+                  <span className={darkMode ? 'text-[#2f81f7] underline' : 'text-[#0969da] underline'}>
+                    browse file
+                  </span>
+                </p>
+                <p className="text-xs text-[#7d8590]">
+                  Local browser encryption • Zero server uploads
+                </p>
+              </div>
+            </div>
+          ) : (
+            <form onSubmit={handleEncrypt} className="space-y-4">
+              <div
+                className={`rounded-[6px] border overflow-hidden ${
+                  darkMode ? 'border-[#30363d] bg-[#0d1117]' : 'border-[#d0d7de] bg-[#ffffff]'
+                }`}
+              >
+                <div
+                  className={`px-4 py-2.5 border-b flex items-center justify-between gap-3 ${
+                    darkMode
+                      ? 'bg-[#161b22] border-[#30363d]'
+                      : 'bg-[#f6f8fa] border-[#d0d7de]'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Icon name="FileText" className="w-4 h-4 text-[#7d8590]" />
+                    <span className={`text-xs font-semibold truncate ${darkMode ? 'text-[#e6edf3]' : 'text-[#1f2328]'}`}>
+                      {pdfFile.name}
+                    </span>
+                    <span className="font-mono text-xs text-[#7d8590] shrink-0">
+                      ({formatBytes(pdfFile.size)} • {pageCount} {pageCount === 1 ? 'page' : 'pages'})
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleReset}
+                    className={`px-2.5 py-1 rounded-[6px] border text-xs font-medium shrink-0 transition-colors ${
+                      darkMode
+                        ? 'bg-[#21262d] hover:bg-[#30363d] border-[#f0f6fc1a] text-[#c9d1d9]'
+                        : 'bg-[#f6f8fa] hover:bg-[#f3f4f6] border-[#1f232826] text-[#24292f]'
+                    }`}
+                  >
+                    Change file
+                  </button>
+                </div>
+
+                <div className="p-4 sm:p-5 space-y-4 max-w-xl">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="protect-password"
+                      className={`block text-xs font-semibold ${
+                        darkMode ? 'text-[#e6edf3]' : 'text-[#1f2328]'
+                      }`}
+                    >
+                      Password <span className="text-[#f85149]">*</span>
+                    </label>
+                    <div className="relative">
+                      <input
+                        id="protect-password"
+                        type={showPassword ? 'text' : 'password'}
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="Enter password"
+                        className={`w-full pl-3 pr-10 py-1.5 text-sm rounded-[6px] border outline-none transition-colors ${
+                          darkMode
+                            ? 'bg-[#0d1117] border-[#30363d] text-[#e6edf3] placeholder-[#7d8590] focus:border-[#2f81f7] focus:ring-1 focus:ring-[#2f81f7]'
+                            : 'bg-[#f6f8fa] border-[#d0d7de] text-[#1f2328] placeholder-[#656d76] focus:bg-white focus:border-[#0969da] focus:ring-1 focus:ring-[#0969da]'
+                        }`}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((prev) => !prev)}
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                        className="absolute right-2.5 top-2 text-[#7d8590] hover:text-[#2f81f7]"
+                      >
+                        <Icon name={showPassword ? 'EyeOff' : 'Eye'} className="w-4 h-4" />
+                      </button>
+                    </div>
+
+                    {password.length > 0 && (
+                      <div className="pt-1 space-y-1">
+                        <div className="flex gap-1 h-1">
+                          {[1, 2, 3, 4].map((lvl) => (
+                            <div
+                              key={lvl}
+                              className={`flex-1 rounded-[2px] ${
+                                strength.score >= lvl
+                                  ? strength.bar
+                                  : darkMode
+                                  ? 'bg-[#21262d]'
+                                  : 'bg-[#d0d7de]'
+                              }`}
+                            />
+                          ))}
+                        </div>
+                        <p className="text-[11px] text-[#7d8590]">
+                          Strength: <span className={`font-semibold ${strength.text}`}>{strength.label}</span>
+                        </p>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="protect-confirm-password"
+                      className={`block text-xs font-semibold ${
+                        darkMode ? 'text-[#e6edf3]' : 'text-[#1f2328]'
+                      }`}
+                    >
+                      Confirm Password <span className="font-normal text-[#7d8590]">(optional)</span>
+                    </label>
+                    <input
+                      id="protect-confirm-password"
+                      type={showPassword ? 'text' : 'password'}
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="Re-enter password"
+                      className={`w-full px-3 py-1.5 text-sm rounded-[6px] border outline-none transition-colors ${
+                        confirmPassword && confirmPassword !== password
+                          ? 'border-[#f85149] focus:border-[#f85149]'
+                          : darkMode
+                          ? 'bg-[#0d1117] border-[#30363d] text-[#e6edf3] placeholder-[#7d8590] focus:border-[#2f81f7] focus:ring-1 focus:ring-[#2f81f7]'
+                          : 'bg-[#f6f8fa] border-[#d0d7de] text-[#1f2328] placeholder-[#656d76] focus:bg-white focus:border-[#0969da] focus:ring-1 focus:ring-[#0969da]'
+                      }`}
+                    />
+                    {confirmPassword && confirmPassword !== password && (
+                      <p className="text-xs text-[#f85149]">Passwords do not match.</p>
+                    )}
+                  </div>
+
+                  <div className="pt-1 flex flex-wrap items-center gap-2.5">
+                    <button
+                      type="submit"
+                      disabled={isEncrypting || !password}
+                      className={`px-4 py-1.5 rounded-[6px] text-xs font-semibold text-white flex items-center gap-1.5 transition-colors ${
+                        isEncrypting || !password
+                          ? 'opacity-50 cursor-not-allowed bg-[#238636]'
+                          : darkMode
+                          ? 'bg-[#238636] hover:bg-[#2ea043] border border-[#f0f6fc1a]'
+                          : 'bg-[#1f883d] hover:bg-[#1a7f37] border border-[#1f232826]'
+                      }`}
+                    >
+                      {isEncrypting ? (
+                        <>
+                          <Icon name="RefreshCw" className="w-3.5 h-3.5 animate-spin text-white" />
+                          <span>Encrypting...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Icon name="Lock" className="w-3.5 h-3.5 text-white" />
+                          <span>Encrypt &amp; Download PDF</span>
+                        </>
+                      )}
+                    </button>
+
+                    {isDone && (
+                      <button
+                        type="button"
+                        onClick={handleReset}
+                        className={`px-3 py-1.5 rounded-[6px] border text-xs font-medium transition-colors ${
+                          darkMode
+                            ? 'bg-[#21262d] hover:bg-[#30363d] border-[#f0f6fc1a] text-[#c9d1d9]'
+                            : 'bg-[#f6f8fa] hover:bg-[#f3f4f6] border-[#1f232826] text-[#24292f]'
+                        }`}
+                      >
+                        Reset
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {isDone && (
+                <div
+                  className={`flex items-center gap-2 px-4 py-3 rounded-[6px] border text-xs ${
+                    darkMode
+                      ? 'bg-[#2ea0431a] border-[#3fb95066] text-[#3fb950]'
+                      : 'bg-[#dafbe1] border-[#4ac26b66] text-[#1a7f37]'
+                  }`}
+                >
+                  <Icon name="CheckCircle2" className="w-4 h-4 text-[#3fb950]" />
+                  <span>
+                    Saved{' '}
+                    <span className="font-mono font-semibold">
+                      {pdfFile.name.replace(/\.pdf$/i, '')}-protected.pdf
+                    </span>
+                  </span>
+                </div>
+              )}
+            </form>
+          )}
+        </div>
+      );
+    }
+
+    // ========================================================================
+    // MAIN APPLICATION SHELL
+    // ========================================================================
+    function LocalCompressorApp() {
+      const [activeTab, setActiveTab] = useState('image');
+      const [counts, setCounts] = useState({ image: 0, pdf: 0, protect: 0 });
+      const [darkMode, setDarkMode] = useState(() => {
+        if (typeof window !== 'undefined' && window.matchMedia) {
+          return window.matchMedia('(prefers-color-scheme: dark)').matches;
+        }
+        return true;
+      });
+
+      const handleImageCount = useCallback((c) => setCounts((p) => ({ ...p, image: c })), []);
+      const handlePdfCount = useCallback((c) => setCounts((p) => ({ ...p, pdf: c })), []);
+      const handleProtectCount = useCallback((c) => setCounts((p) => ({ ...p, protect: c })), []);
+
+      const tabs = [
+        { id: 'image', label: 'Compress Image', icon: 'Image', count: counts.image },
+        { id: 'compress-pdf', label: 'Compress PDF', icon: 'FileDown', count: counts.pdf },
+        { id: 'protect', label: 'Protect PDF', icon: 'Lock', count: counts.protect }
+      ];
+
+      return (
+        <div
+          className={`min-h-screen flex flex-col font-sans transition-colors ${
+            darkMode ? 'bg-[#0d1117] text-[#e6edf3]' : 'bg-[#ffffff] text-[#1f2328]'
+          }`}
+        >
+          {/* Trust Banner */}
+          <div
+            className={`border-b px-4 py-2 text-xs ${
+              darkMode
+                ? 'bg-[#161b22] border-[#30363d] text-[#c9d1d9]'
+                : 'bg-[#f6f8fa] border-[#d0d7de] text-[#1f2328]'
+            }`}
+          >
+            <div className="max-w-5xl mx-auto flex items-center justify-center gap-2 text-center">
+              <Icon name="ShieldCheck" className="w-4 h-4 text-[#3fb950]" />
+              <span>100% Local &amp; Private — Your files never leave your device. Works offline.</span>
+            </div>
+          </div>
+
+          {/* Header & Underline Tabs */}
+          <header
+            className={`border-b pt-4 ${
+              darkMode ? 'bg-[#010409] border-[#30363d]' : 'bg-[#f6f8fa] border-[#d0d7de]'
+            }`}
+          >
+            <div className="max-w-5xl mx-auto px-4 sm:px-6">
+              <div className="flex items-center justify-between gap-3 mb-4">
+                <div className="flex items-center gap-2.5">
+                  <div
+                    className={`w-8 h-8 rounded-[6px] flex items-center justify-center border ${
+                      darkMode
+                        ? 'bg-[#161b22] border-[#30363d] text-[#e6edf3]'
+                        : 'bg-white border-[#d0d7de] text-[#1f2328]'
+                    }`}
+                  >
+                    <Icon name="Shield" className="w-4 h-4 text-[#238636]" />
+                  </div>
+                  <div>
+                    <h1 className="text-base sm:text-lg font-semibold tracking-tight leading-tight">
+                      Local Compressor
+                    </h1>
+                    <p className="text-xs text-[#7d8590] hidden sm:block">
+                      Target-size image &amp; PDF compression and local PDF encryption
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setDarkMode((prev) => !prev)}
+                  aria-label="Toggle light or dark theme"
+                  className={`px-3 py-1.5 rounded-[6px] border text-xs font-medium flex items-center gap-1.5 transition-colors ${
+                    darkMode
+                      ? 'bg-[#21262d] hover:bg-[#30363d] border-[#f0f6fc1a] text-[#c9d1d9]'
+                      : 'bg-white hover:bg-[#f3f4f6] border-[#1f232826] text-[#24292f]'
+                  }`}
+                >
+                  <Icon
+                    name={darkMode ? 'Sun' : 'Moon'}
+                    className={`w-3.5 h-3.5 ${darkMode ? 'text-[#e3b341]' : 'text-[#656d76]'}`}
+                  />
+                  <span>{darkMode ? 'Light Mode' : 'Dark Mode'}</span>
+                </button>
+              </div>
+
+              <nav role="tablist" aria-label="Local Compressor Tools" className="flex items-center gap-2 overflow-x-auto -mb-px">
+                {tabs.map((tab) => {
+                  const isActive = activeTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={isActive}
+                      onClick={() => setActiveTab(tab.id)}
+                      className={`relative flex items-center gap-2 px-3 py-2.5 text-sm whitespace-nowrap border-b-2 transition-colors ${
+                        isActive
+                          ? darkMode
+                            ? 'border-[#f78166] font-semibold text-[#e6edf3]'
+                            : 'border-[#fd8c73] font-semibold text-[#1f2328]'
+                          : darkMode
+                          ? 'border-transparent text-[#7d8590] hover:text-[#e6edf3] hover:border-[#30363d]'
+                          : 'border-transparent text-[#656d76] hover:text-[#1f2328] hover:border-[#d0d7de]'
+                      }`}
+                    >
+                      <Icon name={tab.icon} className="w-4 h-4 text-[#7d8590]" />
+                      <span>{tab.label}</span>
+                      {tab.count > 0 && (
+                        <span
+                          className={`px-1.5 py-0.5 text-xs font-mono rounded-full ${
+                            darkMode ? 'bg-[#30363d] text-[#e6edf3]' : 'bg-[#afb8c133] text-[#1f2328]'
+                          }`}
+                        >
+                          {tab.count}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </nav>
+            </div>
+          </header>
+
+          {/* Workspace */}
+          <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-6">
+            {activeTab === 'image' && (
+              <ImageCompressor darkMode={darkMode} onCountChange={handleImageCount} />
+            )}
+            {activeTab === 'compress-pdf' && (
+              <PdfCompressor darkMode={darkMode} onCountChange={handlePdfCount} />
+            )}
+            {activeTab === 'protect' && (
+              <PdfProtector darkMode={darkMode} onCountChange={handleProtectCount} />
+            )}
+          </main>
+
+          {/* Clean Local Privacy Footer (No GitHub link) */}
+          <footer
+            className={`border-t py-5 px-4 sm:px-6 text-xs ${
+              darkMode
+                ? 'border-[#30363d] bg-[#010409] text-[#7d8590]'
+                : 'border-[#d0d7de] bg-[#f6f8fa] text-[#656d76]'
+            }`}
+          >
+            <div className="max-w-5xl mx-auto flex items-center justify-center sm:justify-start gap-2 text-center sm:text-left">
+              <Icon name="Check" className="w-3.5 h-3.5 text-[#3fb950]" />
+              <span>
+                100% browser-based processing — your images and PDFs are never uploaded to any external server.
+              </span>
+            </div>
+          </footer>
+        </div>
+      );
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<LocalCompressorApp />);
+  </script>
+</body>
+</html>
